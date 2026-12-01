@@ -35,8 +35,8 @@ export const create = mutation({
     const versionName = args.versionName.trim();
     if (!versionName) throw new Error("Version name cannot be empty");
 
-    // Rate limit: 5 uploads per hour
-    await checkRateLimit(ctx, `upload:${userId}`, 5, 3_600_000);
+    // Rate limit: 10 uploads per hour
+    await checkRateLimit(ctx, `upload:${userId}`, 10, 3_600_000);
 
     const versionId = await ctx.db.insert("versions", {
       ...args,

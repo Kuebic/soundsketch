@@ -74,7 +74,7 @@
 |-------------|--------|----------------|
 | Optimistic updates (comments) | Done | `commentCreateOptimistic` helper in `src/lib/optimisticUpdates.ts`, wired via `withOptimisticUpdate` in `CommentForm` |
 | Rate limiting (comments) | Done | `convex/lib/rateLimit.ts` helper, 10/min authenticated, 5/min per-track guest. `rateLimits` table in schema |
-| Rate limiting (uploads) | Done | 5 uploads/hour per user via `checkRateLimit` in `convex/versions.ts` |
+| Rate limiting (uploads) | Done | 10 uploads/hour per user via `checkRateLimit` in `convex/versions.ts` |
 | Anonymous user identification | Done | Persistent identity via localStorage (`anonymousId`), funny generated names (adjective-animal), edit/delete authorization, optional comment claiming on signup/login via modal (`ClaimCommentsModal`) with selective claim/decline |
 | Username-based authentication | Done | Username field in schema, login via username or email, optional email on signup, password confirmation |
 | Account management | Done | Email editing, password change (with current password verification and session invalidation), account deletion with two modes: "keep_comments" (anonymize) or "delete_everything" (full removal). Cascading deletion of tracks, versions, comments, R2 files, and trackAccess records |
