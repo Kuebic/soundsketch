@@ -126,7 +126,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     handedOffRef.current = null;
     if (handedOff) {
       setCurrentTime(audio.currentTime);
-      return;
+      return invalidatePendingLoad;
     }
 
     invalidatePendingLoad();
