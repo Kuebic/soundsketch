@@ -181,7 +181,7 @@
 | ClaimCommentsModal | `src/components/auth/ClaimCommentsModal.tsx` | Done: modal to selectively claim anonymous comments after login/signup |
 | TrackPlayer | `src/components/audio/TrackPlayer.tsx` | Done: waveform + timestamp markers + single-click seek + double-click / button timestamp comment trigger + edge time readouts + keyboard shortcuts |
 | PlaybackControls | `src/components/audio/PlaybackControls.tsx` | Done: transport controls, Comment at timestamp CTA, speed cycler, desktop volume + mute memory |
-| PlayerProvider | `src/components/audio/PlayerProvider.tsx` | Done: owns shared `<audio>` for the queue; synchronous load cancellation via token on close/switch, retries once with fresh URL, toasts + skips on failure |
+| PlayerProvider | `src/components/audio/PlayerProvider.tsx` | Done: owns shared `<audio>` for the queue; synchronous load cancellation via token on close/switch, retries once with fresh URL, toasts + skips on failure; prefetches the next item's URL and starts it inside the `ended` event so a backgrounded mobile tab keeps advancing |
 | PlayerBar | `src/components/audio/PlayerBar.tsx` | Done: fixed bottom bar with custom pointer/keyboard `role="slider"` seek bar, prev/play/next, title link, mobile time readout, volume, close button |
 | TrackCard | `src/components/tracks/TrackCard.tsx` | Done: reusable card for Home + Profile; subtle lift hover, play/pause button (queues `list`), stretched link, "Add to playlist" button when signed in, accent border when current, creator + relative time + optional privacy badge |
 | TrackDescription | `src/components/tracks/TrackDescription.tsx` | Done: preserves newlines, responsive line-clamped preview (2 lines mobile, 4 lines `sm+`) with Show more/less when overflowing |
@@ -223,7 +223,7 @@ All routes wired: `/`, `/login`, `/track/:shareableId`, `/playlist/:shareableId`
 - **R2 upload flow**: `r2.getVersionUploadUrls` / `r2.getAttachmentUploadUrl` (server mints key) → `putToSignedUrl` → save key via mutation (server checks key prefix)
 - **R2 playback flow**: `useVersionStreamUrl(versionId)` (1hr URL, 55-min cache) → WaveSurfer
 - **Attachment flow**: Select file → validate → upload to R2 → store r2Key in comment. Display: images show inline thumbnail (click for fullscreen lightbox), audio plays via `<audio>` element, others show download link
-- **Queue playback**: `usePlayer().playFrom(list, trackId)` → `PlayerProvider` fetches each track's stream URL when it starts → shared `<audio>`. No waveform, no persistence across reloads
+- **Queue playback**: `usePlayer().playFrom(list, trackId)` → `PlayerProvider` fetches each track's stream URL when it starts (and the next one's, ahead of time) → shared `<audio>`. No waveform, no persistence across reloads
 - **WaveSurfer**: Initialize in useEffect, destroy in cleanup. Never leak instances.
 - **Styling**: Tailwind with `studio.*` custom colors, `.card`/`.input` base classes, dark mode default
 
