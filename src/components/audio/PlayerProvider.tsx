@@ -3,7 +3,7 @@ import { useAction } from 'convex/react';
 import { toast } from 'sonner';
 import { api } from '../../../convex/_generated/api';
 import { PlayerContext, type Player } from '@/hooks/usePlayer';
-import { loadCachedUrl, versionStreamKey } from '@/hooks/useSignedUrl';
+import { loadCachedUrl, peekCachedUrl, versionStreamKey } from '@/hooks/useSignedUrl';
 import { claimAudioFocus, releaseAudioFocus } from '@/lib/audioFocus';
 import { buildQueue, nextIndex, previousTarget, type QueueItem } from '@/lib/queue';
 import type { VersionId } from '@/types';
@@ -44,6 +44,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const current: QueueItem | null = queue[index] ?? null;
   const currentRef = useRef<QueueItem | null>(current);
   currentRef.current = current;
+  const queueRef = useRef({ queue, index });
+  queueRef.current = { queue, index };
+  // The item the 'ended' handler already started, so the load effect leaves it playing.
+  const handedOffRef = useRef<QueueItem | null>(null);
   // Shared synchronous token invalidated on every item switch, unmount, or close().
   const loadTokenRef = useRef(0);
   const pendingMetadataListenerRef = useRef<(() => void) | null>(null);
@@ -87,10 +91,44 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     [advance]
   );
 
+  /**
+   * The current item played out. Start the next one inside this event when
+   * its URL is already cached: a backgrounded mobile browser suspends the page
+   * or refuses play() once audio stops, so waiting for a render and a URL
+   * request would end the queue there.
+   */
+  const onEnded = useCallback(() => {
+    const { queue, index } = queueRef.current;
+    const i = nextIndex(index, queue.length);
+    const nextItem = i === null ? null : queue[i];
+    const url = nextItem && peekCachedUrl(versionStreamKey(nextItem.versionId));
+    if (nextItem && url) {
+      invalidatePendingLoad();
+      retriedRef.current = false;
+      currentRef.current = nextItem;
+      handedOffRef.current = nextItem;
+      audio.src = url;
+      audio.play().catch(() => {});
+    }
+    advance();
+  }, [audio, advance, invalidatePendingLoad]);
+
   // Load and start the current item whenever one is (re)started.
   useEffect(() => {
     const item = currentRef.current;
     if (!item) return;
+    // Fetch the next item's URL now, while this page is surely awake.
+    const { queue, index } = queueRef.current;
+    const after = queue[index + 1];
+    if (after) loadUrl(after.versionId).catch(() => {});
+
+    const handedOff = handedOffRef.current === item;
+    handedOffRef.current = null;
+    if (handedOff) {
+      setCurrentTime(audio.currentTime);
+      return;
+    }
+
     invalidatePendingLoad();
     const token = loadTokenRef.current;
     retriedRef.current = false;
@@ -175,7 +213,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     audio.addEventListener('playing', onPlaying);
     audio.addEventListener('timeupdate', onTimeUpdate);
     audio.addEventListener('durationchange', onDuration);
-    audio.addEventListener('ended', advance);
+    audio.addEventListener('ended', onEnded);
     audio.addEventListener('error', onError);
 
     return () => {
@@ -185,12 +223,12 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       audio.removeEventListener('playing', onPlaying);
       audio.removeEventListener('timeupdate', onTimeUpdate);
       audio.removeEventListener('durationchange', onDuration);
-      audio.removeEventListener('ended', advance);
+      audio.removeEventListener('ended', onEnded);
       audio.removeEventListener('error', onError);
       audio.pause();
       releaseAudioFocus(pauseAudio);
     };
-  }, [audio, advance, invalidatePendingLoad, loadUrl, skip]);
+  }, [audio, onEnded, invalidatePendingLoad, loadUrl, skip]);
 
   const playFrom = useCallback<Player['playFrom']>((tracks, trackId, source) => {
     const items = buildQueue(tracks, trackId);

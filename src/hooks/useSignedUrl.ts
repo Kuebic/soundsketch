@@ -23,6 +23,12 @@ export async function loadCachedUrl(
   return url;
 }
 
+/** The cached URL for `cacheKey` if it is still fresh, without fetching. */
+export function peekCachedUrl(cacheKey: string): string | null {
+  const cached = cache.get(cacheKey);
+  return cached && cached.expiresAt > Date.now() ? cached.url : null;
+}
+
 export const versionStreamKey = (versionId: VersionId) => `version:${versionId}`;
 
 function useCachedUrl(cacheKey: string | undefined, fetchUrl: () => Promise<{ url: string }>) {
