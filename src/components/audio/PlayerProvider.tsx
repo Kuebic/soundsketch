@@ -155,6 +155,12 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     );
   }, [itemAfterCurrent, loadUrl, resetStandby, standby]);
 
+  /** Stop the previous item's tail (it ended, failed or was paused) and preload the next item in its place. */
+  const releaseTail = useCallback(() => {
+    resetStandby();
+    preloadNext();
+  }, [preloadNext, resetStandby]);
+
   /**
    * Start the preloaded next item on the standby element and make it active.
    * The old element plays out whatever is left of its item. False when the
@@ -226,7 +232,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const pauseAll = () => {
       active().pause();
-      if (retiringRef.current) resetStandby();
+      if (retiringRef.current) releaseTail();
     };
 
     const onPlay = (e: Event) => {
@@ -258,10 +264,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       const audio = active();
       if (e.currentTarget !== audio) {
         // The previous item's tail finished under the new one: free its element for the next preload.
-        if (retiringRef.current && e.currentTarget === standby()) {
-          resetStandby();
-          preloadNext();
-        }
+        if (retiringRef.current && e.currentTarget === standby()) releaseTail();
         return;
       }
       if (handOff()) return;
@@ -282,7 +285,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
 
     const onError = (e: Event) => {
       const audio = active();
-      if (e.currentTarget !== audio) return; // a failed preload just isn't handed off
+      if (e.currentTarget !== audio) {
+        // A failed preload just isn't handed off; a failed tail must not block the next preload.
+        if (retiringRef.current && e.currentTarget === standby()) releaseTail();
+        return;
+      }
       const item = currentRef.current;
       if (!item) return;
       // A broken file won't fix itself; an expired URL will with a fresh one.
@@ -336,7 +343,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       }
       releaseAudioFocus(pauseAll);
     };
-  }, [players, active, standby, advance, handOff, invalidatePendingLoad, itemAfterCurrent, loadUrl, preloadNext, resetStandby, skip]);
+  }, [players, active, standby, advance, handOff, invalidatePendingLoad, itemAfterCurrent, loadUrl, releaseTail, skip]);
 
   const playFrom = useCallback<Player['playFrom']>((tracks, trackId, source) => {
     const items = buildQueue(tracks, trackId);
@@ -368,9 +375,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       audio.play().catch(() => {});
     } else {
       audio.pause();
-      if (retiringRef.current) resetStandby();
+      if (retiringRef.current) releaseTail();
     }
-  }, [active, hasMedia, resetStandby]);
+  }, [active, hasMedia, releaseTail]);
 
   const previous = useCallback(() => {
     const audio = active();
