@@ -19,16 +19,42 @@ interface QueueState {
   ended: boolean;
 }
 
+/** Seconds before the current item ends that the next one starts under its tail. */
+const OVERLAP_SECONDS = 0.5;
+
+/** Stop an element and drop its media. */
+function clearElement(el: HTMLAudioElement) {
+  el.pause();
+  if (el.hasAttribute('src')) {
+    el.removeAttribute('src');
+    el.load();
+  }
+}
+
 /**
- * Owns the one audio element the queue plays through. Mounted above the
- * routes so playback continues across pages.
+ * Owns the audio the queue plays through. Mounted above the routes so
+ * playback continues across pages.
+ *
+ * Two elements take turns: the active one plays the current item while the
+ * standby one preloads the next, and starts it just before the current one
+ * ends. Android mutes a backgrounded browser that goes silent between tracks,
+ * so the handoff must never leave a gap.
  */
 export function PlayerProvider({ children }: { children: ReactNode }) {
   const getStreamUrl = useAction(api.r2.getVersionStreamUrl);
   const getStreamUrlRef = useRef(getStreamUrl);
   getStreamUrlRef.current = getStreamUrl;
 
-  const [audio] = useState(() => new Audio());
+  const [players] = useState(() => [new Audio(), new Audio()] as const);
+  const activeRef = useRef(0);
+  const active = useCallback(() => players[activeRef.current], [players]);
+  const standby = useCallback(() => players[1 - activeRef.current], [players]);
+  // The item the standby element holds, once its media is set.
+  const standbyItemRef = useRef<QueueItem | null>(null);
+  // The standby element is still playing the previous item's tail.
+  const retiringRef = useRef(false);
+  const preloadTokenRef = useRef(0);
+
   const [{ queue, index, playId, source, ended }, setQueueState] = useState<QueueState>({
     queue: [],
     index: 0,
@@ -44,23 +70,27 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const current: QueueItem | null = queue[index] ?? null;
   const currentRef = useRef<QueueItem | null>(current);
   currentRef.current = current;
-  const queueRef = useRef({ queue, index });
-  queueRef.current = { queue, index };
-  // The item the 'ended' handler already started, so the load effect leaves it playing.
+  const queueRef = useRef(queue);
+  queueRef.current = queue;
+  // The item whose media the active element holds. Lags currentRef between a
+  // new selection and its load effect, when the old media's events must not advance the queue.
+  const mediaItemRef = useRef<QueueItem | null>(null);
+  // The item a handoff already started, so the load effect leaves it playing.
   const handedOffRef = useRef<QueueItem | null>(null);
   // Shared synchronous token invalidated on every item switch, unmount, or close().
   const loadTokenRef = useRef(0);
-  const pendingMetadataListenerRef = useRef<(() => void) | null>(null);
+  const pendingMetadataListenerRef = useRef<{ el: HTMLAudioElement; fn: () => void } | null>(null);
   // One fresh-URL retry per item, for stream URLs that expired mid-listen.
   const retriedRef = useRef(false);
 
   const invalidatePendingLoad = useCallback(() => {
     loadTokenRef.current += 1;
-    if (pendingMetadataListenerRef.current) {
-      audio.removeEventListener('loadedmetadata', pendingMetadataListenerRef.current);
+    const pending = pendingMetadataListenerRef.current;
+    if (pending) {
+      pending.el.removeEventListener('loadedmetadata', pending.fn);
       pendingMetadataListenerRef.current = null;
     }
-  }, [audio]);
+  }, []);
 
   const loadUrl = useCallback(
     (versionId: VersionId, fresh = false) =>
@@ -91,53 +121,97 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     [advance]
   );
 
+  /** The queue item after the one playing. Reads refs, so it is right before a render catches up. */
+  const itemAfterCurrent = useCallback((): QueueItem | null => {
+    const q = queueRef.current;
+    const i = currentRef.current ? q.indexOf(currentRef.current) : -1;
+    if (i === -1) return null;
+    const n = nextIndex(i, q.length);
+    return n === null ? null : q[n];
+  }, []);
+
+  /** Drop whatever the standby element holds: a preload or a previous item's tail. */
+  const resetStandby = useCallback(() => {
+    preloadTokenRef.current += 1;
+    standbyItemRef.current = null;
+    retiringRef.current = false;
+    clearElement(standby());
+  }, [standby]);
+
+  /** Load the next item into the standby element, so it can start without a network wait. */
+  const preloadNext = useCallback(() => {
+    if (retiringRef.current) return; // the tail's 'ended' calls this again
+    const item = itemAfterCurrent();
+    if (item && standbyItemRef.current === item) return;
+    resetStandby();
+    if (!item) return;
+    const token = preloadTokenRef.current;
+    loadUrl(item.versionId).then(
+      (url) => {
+        if (preloadTokenRef.current !== token) return;
+        const el = standby();
+        el.preload = 'auto';
+        el.src = url;
+        standbyItemRef.current = item;
+      },
+      () => {}
+    );
+  }, [itemAfterCurrent, loadUrl, resetStandby, standby]);
+
+  /** Stop the previous item's tail (it ended, failed or was paused) and preload the next item in its place. */
+  const releaseTail = useCallback(() => {
+    resetStandby();
+    preloadNext();
+  }, [preloadNext, resetStandby]);
+
   /**
-   * The current item played out. Start the next one inside this event when
-   * its URL is already cached: a backgrounded mobile browser suspends the page
-   * or refuses play() once audio stops, so waiting for a render and a URL
-   * request would end the queue there.
+   * Start the preloaded next item on the standby element and make it active.
+   * The old element plays out whatever is left of its item. False when the
+   * next item is not preloaded.
    */
-  const onEnded = useCallback(() => {
-    const { queue, index } = queueRef.current;
-    const i = nextIndex(index, queue.length);
-    const nextItem = i === null ? null : queue[i];
-    const url = nextItem && peekCachedUrl(versionStreamKey(nextItem.versionId));
-    if (nextItem && url) {
-      invalidatePendingLoad();
-      retriedRef.current = false;
-      currentRef.current = nextItem;
-      handedOffRef.current = nextItem;
-      audio.src = url;
-      audio.play().catch(() => {});
-    }
+  const handOff = useCallback((): boolean => {
+    const item = itemAfterCurrent();
+    const incoming = standby();
+    if (!item || standbyItemRef.current !== item || incoming.error) return false;
+    const outgoing = active();
+    invalidatePendingLoad();
+    retriedRef.current = false;
+    activeRef.current = 1 - activeRef.current;
+    standbyItemRef.current = null;
+    retiringRef.current = !outgoing.paused && !outgoing.ended;
+    if (!retiringRef.current) clearElement(outgoing);
+    currentRef.current = item;
+    mediaItemRef.current = item;
+    handedOffRef.current = item;
+    incoming.play().catch(() => {});
+    setCurrentTime(incoming.currentTime);
+    setDuration(Number.isFinite(incoming.duration) ? incoming.duration : 0);
     advance();
-  }, [audio, advance, invalidatePendingLoad]);
+    return true;
+  }, [active, advance, invalidatePendingLoad, itemAfterCurrent, standby]);
 
   // Load and start the current item whenever one is (re)started.
   useEffect(() => {
     const item = currentRef.current;
     if (!item) return;
-    // Fetch the next item's URL now, while this page is surely awake.
-    const { queue, index } = queueRef.current;
-    const after = queue[index + 1];
-    if (after) loadUrl(after.versionId).catch(() => {});
 
     const handedOff = handedOffRef.current === item;
     handedOffRef.current = null;
     if (handedOff) {
-      setCurrentTime(audio.currentTime);
+      preloadNext();
       return invalidatePendingLoad;
     }
 
     invalidatePendingLoad();
+    resetStandby();
+    const audio = active();
     const token = loadTokenRef.current;
     retriedRef.current = false;
-    audio.pause();
     // Drop the previous item's media, so a failed load cannot leave the bar
     // replaying the last track under this one's name.
-    audio.removeAttribute('src');
-    audio.load();
-    // load() discards the pause event queued above, so say it ourselves.
+    clearElement(audio);
+    mediaItemRef.current = null;
+    // load() discards the pause event queued by clearElement, so say it ourselves.
     setIsPlaying(false);
     setCurrentTime(0);
     setDuration(0);
@@ -146,8 +220,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       (url) => {
         if (loadTokenRef.current !== token) return;
         audio.src = url;
+        mediaItemRef.current = item;
         // Media failures arrive as 'error' events; a blocked autoplay just stays paused.
         audio.play().catch(() => {});
+        preloadNext();
       },
       () => {
         if (loadTokenRef.current === token) skip(item);
@@ -157,24 +233,73 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     return () => {
       invalidatePendingLoad();
     };
-  }, [playId, audio, invalidatePendingLoad, loadUrl, skip]);
+  }, [playId, active, invalidatePendingLoad, loadUrl, preloadNext, resetStandby, skip]);
 
   useEffect(() => {
-    const pauseAudio = () => audio.pause();
+    const pauseAll = () => {
+      active().pause();
+      if (retiringRef.current) releaseTail();
+    };
 
-    const onPlay = () => {
-      claimAudioFocus(pauseAudio);
+    const onPlay = (e: Event) => {
+      if (e.currentTarget !== active()) return;
+      claimAudioFocus(pauseAll);
       setIsPlaying(true);
       setQueueState((s) => (s.ended ? { ...s, ended: false } : s));
     };
-    const onPause = () => setIsPlaying(false);
-    const onPlaying = () => {
-      retriedRef.current = false;
+    const onPause = (e: Event) => {
+      if (e.currentTarget === active()) setIsPlaying(false);
     };
-    const onTimeUpdate = () => setCurrentTime(audio.currentTime);
-    const onDuration = () => setDuration(Number.isFinite(audio.duration) ? audio.duration : 0);
+    const onPlaying = (e: Event) => {
+      if (e.currentTarget === active()) retriedRef.current = false;
+    };
+    const onTimeUpdate = (e: Event) => {
+      const audio = active();
+      if (e.currentTarget !== audio) return;
+      setCurrentTime(audio.currentTime);
+      // Start the next item before this one goes quiet.
+      const left = audio.duration - audio.currentTime;
+      if (mediaItemRef.current !== currentRef.current) return;
+      if (!audio.paused && Number.isFinite(left) && left <= OVERLAP_SECONDS) handOff();
+    };
+    const onDuration = (e: Event) => {
+      const audio = active();
+      if (e.currentTarget === audio) setDuration(Number.isFinite(audio.duration) ? audio.duration : 0);
+    };
 
-    const onError = () => {
+    const onEnded = (e: Event) => {
+      const audio = active();
+      if (e.currentTarget !== audio) {
+        // The previous item's tail finished under the new one: free its element for the next preload.
+        if (retiringRef.current && e.currentTarget === standby()) releaseTail();
+        return;
+      }
+      // Media from a selection the listener already replaced: its load effect takes over.
+      if (mediaItemRef.current !== currentRef.current) return;
+      if (handOff()) return;
+      // Not preloaded: start the next item on this element inside the event when
+      // its URL is cached, since a backgrounded page may not get another chance.
+      const item = itemAfterCurrent();
+      const url = item && peekCachedUrl(versionStreamKey(item.versionId));
+      if (item && url) {
+        invalidatePendingLoad();
+        retriedRef.current = false;
+        currentRef.current = item;
+        mediaItemRef.current = item;
+        handedOffRef.current = item;
+        audio.src = url;
+        audio.play().catch(() => {});
+      }
+      advance();
+    };
+
+    const onError = (e: Event) => {
+      const audio = active();
+      if (e.currentTarget !== audio) {
+        // A failed preload just isn't handed off; a failed tail must not block the next preload.
+        if (retiringRef.current && e.currentTarget === standby()) releaseTail();
+        return;
+      }
       const item = currentRef.current;
       if (!item) return;
       // A broken file won't fix itself; an expired URL will with a fresh one.
@@ -188,16 +313,15 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       loadUrl(item.versionId, true).then(
         (url) => {
           if (loadTokenRef.current !== token) return;
-          if (pendingMetadataListenerRef.current) {
-            audio.removeEventListener('loadedmetadata', pendingMetadataListenerRef.current);
-          }
+          const pending = pendingMetadataListenerRef.current;
+          if (pending) pending.el.removeEventListener('loadedmetadata', pending.fn);
           const onLoadedMetadata = () => {
             pendingMetadataListenerRef.current = null;
             if (loadTokenRef.current === token) {
               audio.currentTime = resumeAt;
             }
           };
-          pendingMetadataListenerRef.current = onLoadedMetadata;
+          pendingMetadataListenerRef.current = { el: audio, fn: onLoadedMetadata };
           audio.addEventListener('loadedmetadata', onLoadedMetadata, { once: true });
           audio.src = url;
           audio.play().catch(() => {});
@@ -208,27 +332,28 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       );
     };
 
-    audio.addEventListener('play', onPlay);
-    audio.addEventListener('pause', onPause);
-    audio.addEventListener('playing', onPlaying);
-    audio.addEventListener('timeupdate', onTimeUpdate);
-    audio.addEventListener('durationchange', onDuration);
-    audio.addEventListener('ended', onEnded);
-    audio.addEventListener('error', onError);
+    const listeners = {
+      play: onPlay,
+      pause: onPause,
+      playing: onPlaying,
+      timeupdate: onTimeUpdate,
+      durationchange: onDuration,
+      ended: onEnded,
+      error: onError,
+    };
+    for (const el of players) {
+      for (const [type, fn] of Object.entries(listeners)) el.addEventListener(type, fn);
+    }
 
     return () => {
       invalidatePendingLoad();
-      audio.removeEventListener('play', onPlay);
-      audio.removeEventListener('pause', onPause);
-      audio.removeEventListener('playing', onPlaying);
-      audio.removeEventListener('timeupdate', onTimeUpdate);
-      audio.removeEventListener('durationchange', onDuration);
-      audio.removeEventListener('ended', onEnded);
-      audio.removeEventListener('error', onError);
-      audio.pause();
-      releaseAudioFocus(pauseAudio);
+      for (const el of players) {
+        for (const [type, fn] of Object.entries(listeners)) el.removeEventListener(type, fn);
+        el.pause();
+      }
+      releaseAudioFocus(pauseAll);
     };
-  }, [audio, onEnded, invalidatePendingLoad, loadUrl, skip]);
+  }, [players, active, standby, advance, handOff, invalidatePendingLoad, itemAfterCurrent, loadUrl, releaseTail, skip]);
 
   const playFrom = useCallback<Player['playFrom']>((tracks, trackId, source) => {
     const items = buildQueue(tracks, trackId);
@@ -243,7 +368,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   }, []);
 
   /** False when the current item has nothing playable: its URL request or the media itself failed. */
-  const hasMedia = useCallback(() => audio.hasAttribute('src') && !audio.error, [audio]);
+  const hasMedia = useCallback(() => {
+    const audio = active();
+    return audio.hasAttribute('src') && !audio.error;
+  }, [active]);
 
   const toggle = useCallback(() => {
     if (!currentRef.current) return;
@@ -252,11 +380,17 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       setQueueState((s) => ({ ...s, playId: s.playId + 1, ended: false }));
       return;
     }
-    if (audio.paused) audio.play().catch(() => {});
-    else audio.pause();
-  }, [audio, hasMedia]);
+    const audio = active();
+    if (audio.paused) {
+      audio.play().catch(() => {});
+    } else {
+      audio.pause();
+      if (retiringRef.current) releaseTail();
+    }
+  }, [active, hasMedia, releaseTail]);
 
   const previous = useCallback(() => {
+    const audio = active();
     const target = previousTarget(index, audio.currentTime);
     if (target === 'restart') {
       audio.currentTime = 0;
@@ -265,40 +399,76 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     } else {
       setQueueState((s) => ({ ...s, index: target, playId: s.playId + 1, ended: false }));
     }
-  }, [audio, hasMedia, index]);
+  }, [active, hasMedia, index]);
 
   const seek = useCallback(
     (seconds: number) => {
-      audio.currentTime = seconds;
+      active().currentTime = seconds;
       setCurrentTime(seconds);
       // Scrubbing back into a finished last track makes it resumable again.
       if (hasMedia()) setQueueState((s) => (s.ended ? { ...s, ended: false } : s));
     },
-    [audio, hasMedia]
+    [active, hasMedia]
   );
 
   const setVolume = useCallback(
     (v: number) => {
-      audio.volume = v;
+      for (const el of players) el.volume = v;
       setVolumeState(v);
     },
-    [audio]
+    [players]
   );
 
   const close = useCallback(() => {
     // Synchronously invalidate any in-flight URL loads or retry metadata listeners
-    // before resetting the audio element and queue.
+    // before resetting the audio elements and queue.
     invalidatePendingLoad();
+    resetStandby();
     currentRef.current = null;
-    audio.pause();
-    audio.removeAttribute('src');
-    audio.load();
+    mediaItemRef.current = null;
+    clearElement(active());
     // load() discards the queued pause event.
     setIsPlaying(false);
     setCurrentTime(0);
     setDuration(0);
     setQueueState((s) => ({ queue: [], index: 0, playId: s.playId + 1, source: null, ended: false }));
-  }, [audio, invalidatePendingLoad]);
+  }, [active, invalidatePendingLoad, resetStandby]);
+
+  // Lock-screen and notification controls.
+  useEffect(() => {
+    if (!('mediaSession' in navigator) || typeof MediaMetadata === 'undefined') return;
+    navigator.mediaSession.metadata = current
+      ? new MediaMetadata({ title: current.title, artist: current.creatorName, album: 'SoundSketch' })
+      : null;
+  }, [current]);
+
+  useEffect(() => {
+    if (!('mediaSession' in navigator)) return;
+    const session = navigator.mediaSession;
+    const handlers: [MediaSessionAction, MediaSessionActionHandler][] = [
+      ['play', () => { if (active().paused) toggle(); }],
+      ['pause', () => { if (!active().paused) toggle(); }],
+      ['nexttrack', next],
+      ['previoustrack', previous],
+      ['seekto', (d) => { if (d.seekTime !== undefined) seek(d.seekTime); }],
+    ];
+    for (const [action, handler] of handlers) {
+      try {
+        session.setActionHandler(action, handler);
+      } catch {
+        // Unsupported action in this browser.
+      }
+    }
+    return () => {
+      for (const [action] of handlers) {
+        try {
+          session.setActionHandler(action, null);
+        } catch {
+          // Unsupported action in this browser.
+        }
+      }
+    };
+  }, [active, toggle, next, previous, seek]);
 
   const player = useMemo<Player>(
     () => ({
