@@ -72,6 +72,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   currentRef.current = current;
   const queueRef = useRef(queue);
   queueRef.current = queue;
+  // The item whose media the active element holds. Lags currentRef between a
+  // new selection and its load effect, when the old media's events must not advance the queue.
+  const mediaItemRef = useRef<QueueItem | null>(null);
   // The item a handoff already started, so the load effect leaves it playing.
   const handedOffRef = useRef<QueueItem | null>(null);
   // Shared synchronous token invalidated on every item switch, unmount, or close().
@@ -178,6 +181,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     retiringRef.current = !outgoing.paused && !outgoing.ended;
     if (!retiringRef.current) clearElement(outgoing);
     currentRef.current = item;
+    mediaItemRef.current = item;
     handedOffRef.current = item;
     incoming.play().catch(() => {});
     setCurrentTime(incoming.currentTime);
@@ -206,6 +210,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     // Drop the previous item's media, so a failed load cannot leave the bar
     // replaying the last track under this one's name.
     clearElement(audio);
+    mediaItemRef.current = null;
     // load() discards the pause event queued by clearElement, so say it ourselves.
     setIsPlaying(false);
     setCurrentTime(0);
@@ -215,6 +220,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       (url) => {
         if (loadTokenRef.current !== token) return;
         audio.src = url;
+        mediaItemRef.current = item;
         // Media failures arrive as 'error' events; a blocked autoplay just stays paused.
         audio.play().catch(() => {});
         preloadNext();
@@ -253,6 +259,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       setCurrentTime(audio.currentTime);
       // Start the next item before this one goes quiet.
       const left = audio.duration - audio.currentTime;
+      if (mediaItemRef.current !== currentRef.current) return;
       if (!audio.paused && Number.isFinite(left) && left <= OVERLAP_SECONDS) handOff();
     };
     const onDuration = (e: Event) => {
@@ -267,6 +274,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         if (retiringRef.current && e.currentTarget === standby()) releaseTail();
         return;
       }
+      // Media from a selection the listener already replaced: its load effect takes over.
+      if (mediaItemRef.current !== currentRef.current) return;
       if (handOff()) return;
       // Not preloaded: start the next item on this element inside the event when
       // its URL is cached, since a backgrounded page may not get another chance.
@@ -276,6 +285,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         invalidatePendingLoad();
         retriedRef.current = false;
         currentRef.current = item;
+        mediaItemRef.current = item;
         handedOffRef.current = item;
         audio.src = url;
         audio.play().catch(() => {});
@@ -415,6 +425,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     invalidatePendingLoad();
     resetStandby();
     currentRef.current = null;
+    mediaItemRef.current = null;
     clearElement(active());
     // load() discards the queued pause event.
     setIsPlaying(false);
